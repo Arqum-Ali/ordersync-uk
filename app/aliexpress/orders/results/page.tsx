@@ -51,7 +51,7 @@ function toTimestamp(value: any): number | null {
 function parseOrderDate(value: any): number | null {
   if (!value) return null;
 
-  const dateString = String(value).trim();
+  const dateString = String(value).trim().replace(/\[[^\]]*\]$/, '');
   const normalized = dateString.includes('T')
     ? dateString
     : dateString.replace(' ', 'T');
@@ -70,7 +70,12 @@ function formatDate(value: any): string {
 
   if (!timestamp) return '';
 
-  return new Date(timestamp).toLocaleString('en-GB');
+  return new Date(timestamp).toLocaleString('en-GB', {
+    timeZone: 'Asia/Karachi',
+    day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour12: false,
+  });
 }
 
 function formatOrderDate(value: any): string {
@@ -78,7 +83,7 @@ function formatOrderDate(value: any): string {
 
   if (!timestamp) return String(value || '');
 
-  return new Date(timestamp).toLocaleString('en-GB');
+  return formatDate(timestamp);
 }
 
 function isDeliveryEvent(event: any): boolean {
@@ -141,9 +146,9 @@ function getTrackingSummary(orderResult: OrderResult, order: any) {
           .filter(Boolean)
           .join(', ');
 
-  const couriers = lines.flatMap((line: any) =>
-    [line.carrier_name, line.cp_name].filter(Boolean)
-  );
+  const couriers = lines
+    .map((line: any) => String(line.cp_name || '').trim())
+    .filter(Boolean);
 
   const uniqueCouriers = [...new Set(couriers)];
 
@@ -171,6 +176,7 @@ function getTrackingSummary(orderResult: OrderResult, order: any) {
   const orderTimestamp = parseOrderDate(order.gmt_create);
 
   let deliveryDays = '';
+  let deliveryDaysValue: number | null = null;
   let deliveryPerformance = 'Not Delivered';
   let deliveryDate = '';
 
@@ -180,7 +186,8 @@ function getTrackingSummary(orderResult: OrderResult, order: any) {
     const difference = deliveryTimestamp - orderTimestamp;
 
     if (difference >= 0) {
-      deliveryDays = `${(difference / DAY_MS).toFixed(1)} days`;
+      deliveryDaysValue = difference / DAY_MS;
+      deliveryDays = `${deliveryDaysValue.toFixed(1)} days`;
 
       deliveryPerformance =
         difference > 10 * DAY_MS ? 'Late' : 'On Time';
@@ -202,6 +209,7 @@ function getTrackingSummary(orderResult: OrderResult, order: any) {
     description: latestEvent?.tracking_detail_desc || '',
     deliveryDate,
     deliveryDays,
+    deliveryDaysValue,
     deliveryPerformance,
   };
 }
@@ -247,7 +255,7 @@ function getOrderRows(results: OrderResult[]) {
 
         created: formatOrderDate(order.gmt_create),
         orderStatus: order.order_status || '',
-        paymentDate: order.order_paidtime_string || '',
+        paymentDate: formatOrderDate(order.order_paidtime_string),
 
         courier: tracking.courier,
         tracking: tracking.tracking,
@@ -255,6 +263,7 @@ function getOrderRows(results: OrderResult[]) {
         description: tracking.description,
         deliveryDate: tracking.deliveryDate,
         deliveryDays: tracking.deliveryDays,
+        deliveryDaysValue: tracking.deliveryDaysValue,
         deliveryPerformance: tracking.deliveryPerformance,
 
         storeName: store.store_name || '',
@@ -345,6 +354,7 @@ export default function OrderResultsPage() {
 
   const [results, setResults] = useState<OrderResult[]>([]);
   const [pageLoading, setPageLoading] = useState(true);
+  const [orderFilter, setOrderFilter] = useState<'all' | 'late' | 'over7'>('all');
 
   useEffect(() => {
     let cancelled = false;
@@ -527,7 +537,16 @@ export default function OrderResultsPage() {
     };
   }, []);
 
-  const spreadsheetRows = getOrderRows(results);
+  const allSpreadsheetRows = getOrderRows(results);
+  const lateRows = allSpreadsheetRows.filter(row => row.deliveryPerformance === 'Late');
+  const over7Rows = allSpreadsheetRows.filter(row =>
+    typeof row.deliveryDaysValue === 'number' && row.deliveryDaysValue > 7
+  );
+  const totalOrders = new Set(allSpreadsheetRows.map(row => row.orderId)).size;
+  const lateOrders = new Set(lateRows.map(row => row.orderId)).size;
+  const over7Orders = new Set(over7Rows.map(row => row.orderId)).size;
+  const spreadsheetRows = orderFilter === 'late' ? lateRows
+    : orderFilter === 'over7' ? over7Rows : allSpreadsheetRows;
 
   if (pageLoading) {
     return (
@@ -594,8 +613,30 @@ export default function OrderResultsPage() {
             </div>
           </div>
 
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '20px' }}>
+            {([
+              ['all', `All Orders (${totalOrders})`, '#2563eb'],
+              ['late', `Late Orders (${lateOrders})`, '#dc2626'],
+              ['over7', `More Than 7 Days (${over7Orders})`, '#d97706'],
+            ] as const).map(([filter, label, color]) => (
+              <button
+                key={filter}
+                type="button"
+                aria-pressed={orderFilter === filter}
+                onClick={() => setOrderFilter(filter)}
+                style={{
+                  ...styles.filterButton,
+                  background: orderFilter === filter ? color : '#ffffff',
+                  color: orderFilter === filter ? '#ffffff' : color,
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           {spreadsheetRows.length === 0 ? (
-            <p>No order results are available.</p>
+            <p>{orderFilter === 'all' ? 'No order results are available.' : 'No orders match this filter.'}</p>
           ) : (
             <div style={styles.tableWrapper}>
               <table style={styles.table}>
@@ -744,6 +785,16 @@ const styles: Record<string, React.CSSProperties> = {
     flexWrap: 'wrap',
     gap: '12px',
     marginBottom: '18px',
+  },
+
+  filterButton: {
+    padding: '10px 16px',
+    border: '1px solid #dce2eb',
+    borderRadius: '8px',
+    fontSize: '13px',
+    fontWeight: 700,
+    cursor: 'pointer',
+    transition: 'all 0.2s ease',
   },
 
   tableWrapper: {
