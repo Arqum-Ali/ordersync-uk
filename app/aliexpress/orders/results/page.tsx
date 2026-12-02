@@ -109,26 +109,43 @@ async function fetchWithRetry(
   maxRetries = 3
 ): Promise<Response> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    await sleep(1500);
     const response = await fetch(url, options);
-    const data = await response.clone().json().catch(() => null);
-    const isRateLimited =
-      response.status === 429 || data?.error?.code === 'ApiCallLimit';
 
-    if (!isRateLimited || attempt === maxRetries) return response;
+    const data = await response.clone().json().catch(() => null);
+
+    const isRateLimited =
+      response.status === 429 ||
+      data?.error?.code === 'ApiCallLimit';
+
+    if (!isRateLimited || attempt === maxRetries) {
+      return response;
+    }
 
     const retryAfter = response.headers.get('Retry-After');
-    const retrySeconds = retryAfter === null ? 0 : Number(retryAfter);
-    const banMatch = String(data?.error?.msg || '').match(/last\s+(\d+)\s+seconds?/i);
-    const banMs = banMatch ? Number(banMatch[1]) * 1000 : 0;
+
+    const retrySeconds =
+      retryAfter === null ? 0 : Number(retryAfter);
+
+    const banMatch = String(data?.error?.msg || '')
+      .match(/last\s+(\d+)\s+seconds?/i);
+
+    const banMs = banMatch
+      ? Number(banMatch[1]) * 1000
+      : 0;
+
     const waitTime = Math.max(
       2000 * Math.pow(2, attempt),
       Number.isFinite(retrySeconds) ? retrySeconds * 1000 : 0,
       banMs
     );
-    console.warn(`AliExpress rate limit. Retrying in ${waitTime / 1000}s`);
+
+    console.warn(
+      `AliExpress rate limit. Retrying in ${waitTime / 1000}s`
+    );
+
     await sleep(waitTime);
   }
+
   throw new Error('Maximum API retries exceeded.');
 }
 
