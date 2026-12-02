@@ -51,7 +51,7 @@ function toTimestamp(value: any): number | null {
 function parseOrderDate(value: any): number | null {
   if (!value) return null;
 
-  const dateString = String(value).trim();
+  const dateString = String(value).trim().replace(/\[[^\]]+\]$/, '');
   const normalized = dateString.includes('T')
     ? dateString
     : dateString.replace(' ', 'T');
@@ -70,29 +70,30 @@ function formatDate(value: any): string {
 
   if (!timestamp) return '';
 
-  return new Date(timestamp).toLocaleString('en-GB');
+  return new Date(timestamp).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'Europe/London' });
 }
 
 function formatOrderDate(value: any): string {
   const timestamp = parseOrderDate(value);
 
-  if (!timestamp) return String(value || '');
+  if (timestamp === null) return '';
 
-  return new Date(timestamp).toLocaleString('en-GB');
+  return new Date(timestamp).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'Europe/London' });
 }
 
 function isDeliveryEvent(event: any): boolean {
-  const name = String(event?.tracking_name || '').toLowerCase();
-  const description = String(
-    event?.tracking_detail_desc || ''
-  ).toLowerCase();
+  const name = String(event?.tracking_name || '').trim().toLowerCase();
+  const description = String(event?.tracking_detail_desc || '').trim().toLowerCase();
+  return name === 'delivered' || /^(package delivered|successfully delivered|delivered to recipient)[.!]?$/.test(description);
+}
 
-  return (
-    name.includes('delivered') ||
-    description.includes('package delivered') ||
-    description.includes('successfully delivered') ||
-    description.includes('delivered to recipient')
-  );
+// Compare UK calendar dates, independently of daylight saving changes.
+function calendarDay(timestamp: number): number {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date(timestamp));
+  const part = (type: string) => Number(parts.find(p => p.type === type)?.value);
+  return Date.UTC(part('year'), part('month') - 1, part('day')) / DAY_MS;
 }
 
 function getTrackingSummary(orderResult: OrderResult, order: any) {
@@ -147,59 +148,46 @@ function getTrackingSummary(orderResult: OrderResult, order: any) {
 
   const uniqueCouriers = [...new Set(couriers)];
 
-  const deliveryEvents = sortedEvents.filter(
-    (event: any) => isDeliveryEvent(event)
-  );
-
-  const allPackagesDelivered =
-    lines.length > 0 &&
-    lines.every((line: any) =>
-      Array.isArray(line.detail_node_list) &&
-      line.detail_node_list.some((event: any) =>
-        isDeliveryEvent(event)
-      )
-    );
-
-  const deliveryTimestamp = allPackagesDelivered
-    ? Math.max(
-        ...deliveryEvents.map(
-          (event: any) => event.timestamp
-        )
-      )
-    : null;
-
-  const orderTimestamp = parseOrderDate(order.gmt_create);
-
-  let deliveryDays = '';
-  let deliveryPerformance = 'Not Delivered';
-  let deliveryDate = '';
-
-  if (!trackingResult?.ret && lines.length === 0) {
-    deliveryPerformance = 'Tracking Data Not Found';
-  } else if (deliveryTimestamp && orderTimestamp) {
-    const difference = deliveryTimestamp - orderTimestamp;
-
-    if (difference >= 0) {
-      deliveryDays = `${(difference / DAY_MS).toFixed(1)} days`;
-
-      deliveryPerformance =
-        difference > 10 * DAY_MS ? 'Late' : 'On Time';
-
-      deliveryDate = formatDate(deliveryTimestamp);
-    } else {
-      deliveryPerformance = 'Date Check Required';
-      deliveryDate = formatDate(deliveryTimestamp);
-    }
-  } else if (deliveryTimestamp) {
-    deliveryDate = formatDate(deliveryTimestamp);
-    deliveryPerformance = 'Order Date Unavailable';
+  const packages: { eta: number | null; delivered: number | null; difference: number | null; invalidDelivery: boolean }[] = lines.map((line: any) => {
+    const eta = toTimestamp(line.eta_time_stamps);
+    const deliveredEvents = (Array.isArray(line.detail_node_list) ? line.detail_node_list : [])
+      .filter(isDeliveryEvent);
+    const timestamps: number[] = deliveredEvents
+      .map((event: any) => toTimestamp(event.time_stamp))
+      .filter((timestamp: number | null): timestamp is number => timestamp !== null);
+    const delivered = timestamps.length ? Math.min(...timestamps) : null;
+    const invalidDelivery = deliveredEvents.length > 0 && delivered === null;
+    const difference = eta === null || invalidDelivery ? null :
+      calendarDay(delivered ?? Date.now()) - calendarDay(eta);
+    return { eta, delivered, difference, invalidDelivery };
+  });
+  const allDelivered = packages.length > 0 && packages.every(p => p.delivered !== null);
+  const deliveryTimestamp = allDelivered ? Math.max(...packages.map(p => p.delivered!)) : null;
+  const etas = packages.map(p => p.eta).filter((v): v is number => v !== null);
+  const estimatedDelivery = etas.length ? [...new Set(etas.map(formatDate))].join(' / ') : '';
+  const differences = packages.map(p => p.difference).filter((v): v is number => v !== null);
+  const late = differences.some(v => v > 0);
+  const incomplete = packages.some(p => p.difference === null);
+  const daysLate = late ? Math.max(...differences) : incomplete || !packages.length ? '' : 0;
+  let deliveryPerformance = 'Tracking Data Not Found';
+  if (packages.length) {
+    if (late) deliveryPerformance = 'Late';
+    else if (incomplete) deliveryPerformance = packages.some(p => p.invalidDelivery) ? 'Date Check Required' : 'ETA Unavailable';
+    else if (!allDelivered) deliveryPerformance = 'In Transit';
+    else deliveryPerformance = differences.every(v => v < 0) ? 'Early' : 'On Time';
   }
+  const orderTimestamp = parseOrderDate(order.gmt_create);
+  const deliveryDays = deliveryTimestamp !== null && orderTimestamp !== null && deliveryTimestamp >= orderTimestamp
+    ? `${((deliveryTimestamp - orderTimestamp) / DAY_MS).toFixed(1)} days` : '';
+  const deliveryDate = deliveryTimestamp === null ? '' : formatDate(deliveryTimestamp);
 
   return {
     courier: uniqueCouriers.join(' / '),
     tracking: trackingNumber,
     latestTrackingEvent: latestEvent?.tracking_name || '',
     description: latestEvent?.tracking_detail_desc || '',
+    estimatedDelivery,
+    daysLate,
     deliveryDate,
     deliveryDays,
     deliveryPerformance,
@@ -247,12 +235,14 @@ function getOrderRows(results: OrderResult[]) {
 
         created: formatOrderDate(order.gmt_create),
         orderStatus: order.order_status || '',
-        paymentDate: order.order_paidtime_string || '',
+        paymentDate: formatOrderDate(order.order_paidtime_string),
 
         courier: tracking.courier,
         tracking: tracking.tracking,
         latestTrackingEvent: tracking.latestTrackingEvent,
         description: tracking.description,
+        estimatedDelivery: tracking.estimatedDelivery,
+        daysLate: tracking.daysLate,
         deliveryDate: tracking.deliveryDate,
         deliveryDays: tracking.deliveryDays,
         deliveryPerformance: tracking.deliveryPerformance,
@@ -318,7 +308,9 @@ const columns = [
   ['Tracking Number', 'tracking'],
   ['Latest Tracking Event', 'latestTrackingEvent'],
   ['Description', 'description'],
-  ['Delivery Date', 'deliveryDate'],
+  ['Estimated Delivery', 'estimatedDelivery'],
+  ['Actual Delivery', 'deliveryDate'],
+  ['Days Late', 'daysLate'],
   ['Delivery Days', 'deliveryDays'],
   ['Delivery Performance', 'deliveryPerformance'],
 
@@ -345,6 +337,7 @@ export default function OrderResultsPage() {
 
   const [results, setResults] = useState<OrderResult[]>([]);
   const [pageLoading, setPageLoading] = useState(true);
+  const [lateOnly, setLateOnly] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -527,7 +520,11 @@ export default function OrderResultsPage() {
     };
   }, []);
 
-  const spreadsheetRows = getOrderRows(results);
+  const allRows = getOrderRows(results);
+  const lateIds = new Set(allRows.filter(row => row.deliveryPerformance === 'Late').map(row => row.orderId));
+  const totalOrders = new Set(results.map(row => row.orderId)).size;
+  const latePercentage = totalOrders ? (lateIds.size / totalOrders * 100).toFixed(1) : '0.0';
+  const spreadsheetRows = lateOnly ? allRows.filter(row => lateIds.has(row.orderId)) : allRows;
 
   if (pageLoading) {
     return (
@@ -594,8 +591,19 @@ export default function OrderResultsPage() {
             </div>
           </div>
 
+          <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', margin: '16px 0' }}>
+            <strong>Total Orders: {totalOrders}</strong>
+            <strong style={{ color: '#dc2626' }}>Late Orders: {lateIds.size}</strong>
+            <strong>Late Percentage: {latePercentage}%</strong>
+            <span>Pending: {results.filter(r => r.loading).length}</span>
+          </div>
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16, cursor: 'pointer' }}>
+            <input type="checkbox" checked={lateOnly} onChange={e => setLateOnly(e.target.checked)} />
+            Show Late Orders Only
+          </label>
+          <p>Showing {new Set(spreadsheetRows.map(row => row.orderId)).size} of {totalOrders} orders</p>
           {spreadsheetRows.length === 0 ? (
-            <p>No order results are available.</p>
+            <p>{lateOnly ? 'No late orders found.' : 'No order results are available.'}</p>
           ) : (
             <div style={styles.tableWrapper}>
               <table style={styles.table}>
@@ -637,11 +645,11 @@ export default function OrderResultsPage() {
                               style={{
                                 fontWeight: 700,
                                 color:
-                                  row[key] === 'On Time'
+                                  (row[key] === 'On Time' || row[key] === 'Early')
                                     ? '#15803d'
                                     : row[key] === 'Late'
                                       ? '#dc2626'
-                                      : '#64748b',
+                                      : row[key] === 'In Transit' ? '#2563eb' : '#64748b',
                               }}
                             >
                               {String(row[key] ?? '')}
@@ -661,9 +669,10 @@ export default function OrderResultsPage() {
           <p style={styles.note}>
             Excel supplies only the AliExpress Order IDs.
             Order, product, store, payment and tracking information
-            is retrieved from AliExpress. Delivery is Late only
-            when the confirmed delivery timestamp is more than
-            10 full days after the order creation timestamp.
+            is retrieved from AliExpress. An order is Late if any tracked package
+            exceeds its API ETA, whether delivered or still in transit.
+            UK calendar dates are used. Days Late is the maximum package delay.
+            ETA may change after delivery; historical accuracy is not verified.
             Tracking information unavailable from AliExpress
             does not cause the order details to be discarded.
             Tax and discount columns are excluded.
