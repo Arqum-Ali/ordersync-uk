@@ -142,10 +142,9 @@ function getTrackingSummary(orderResult: OrderResult, order: any) {
           .filter(Boolean)
           .join(', ');
 
-  const couriers = lines.flatMap((line: any) =>
-    [line.carrier_name, line.cp_name].filter(Boolean)
-  );
-
+ const couriers = lines
+  .map((line: any) => String(line.cp_name || '').trim())
+  .filter(Boolean);
   const uniqueCouriers = [...new Set(couriers)];
 
   const packages: { eta: number | null; delivered: number | null; difference: number | null; invalidDelivery: boolean }[] = lines.map((line: any) => {
