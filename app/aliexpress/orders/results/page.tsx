@@ -100,6 +100,39 @@ function isDeliveryEvent(event: any): boolean {
   );
 }
 
+function sleep(ms: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithRetry(
+  url: string,
+  options: RequestInit,
+  maxRetries = 3
+): Promise<Response> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    await sleep(1500);
+    const response = await fetch(url, options);
+    const data = await response.clone().json().catch(() => null);
+    const isRateLimited =
+      response.status === 429 || data?.error?.code === 'ApiCallLimit';
+
+    if (!isRateLimited || attempt === maxRetries) return response;
+
+    const retryAfter = response.headers.get('Retry-After');
+    const retrySeconds = retryAfter === null ? 0 : Number(retryAfter);
+    const banMatch = String(data?.error?.msg || '').match(/last\s+(\d+)\s+seconds?/i);
+    const banMs = banMatch ? Number(banMatch[1]) * 1000 : 0;
+    const waitTime = Math.max(
+      2000 * Math.pow(2, attempt),
+      Number.isFinite(retrySeconds) ? retrySeconds * 1000 : 0,
+      banMs
+    );
+    console.warn(`AliExpress rate limit. Retrying in ${waitTime / 1000}s`);
+    await sleep(waitTime);
+  }
+  throw new Error('Maximum API retries exceeded.');
+}
+
 function getTrackingSummary(orderResult: OrderResult, order: any) {
   const trackingResult =
     orderResult.trackingData?.data?.result;
@@ -410,7 +443,7 @@ export default function OrderResultsPage() {
           if (cancelled) return;
 
           try {
-            const orderResponse = await fetch(
+            const orderResponse = await fetchWithRetry(
               '/api/aliexpress/order-details',
               {
                 method: 'POST',
@@ -447,7 +480,7 @@ export default function OrderResultsPage() {
             let trackingMessage = '';
 
             try {
-              const trackingResponse = await fetch(
+              const trackingResponse = await fetchWithRetry(
                 '/api/aliexpress/order-tracking',
                 {
                   method: 'POST',
