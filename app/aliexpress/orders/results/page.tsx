@@ -1,3 +1,4 @@
+
 'use client';
 
 import { useEffect, useState } from 'react';
@@ -22,6 +23,11 @@ interface OrderResult {
   trackingMessage?: string;
   data?: any;
   trackingData?: any;
+
+  // Matched AliExpress account
+  matchedAccountId?: string;
+  matchedAccountLabel?: string;
+  usedFallback?: boolean;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -52,6 +58,7 @@ function parseOrderDate(value: any): number | null {
   if (!value) return null;
 
   const dateString = String(value).trim().replace(/\[[^\]]*\]$/, '');
+
   const normalized = dateString.includes('T')
     ? dateString
     : dateString.replace(' ', 'T');
@@ -87,6 +94,7 @@ function formatOrderDate(value: any): string {
 
 function isDeliveryEvent(event: any): boolean {
   const name = String(event?.tracking_name || '').toLowerCase();
+
   const description = String(
     event?.tracking_detail_desc || ''
   ).toLowerCase();
@@ -267,9 +275,14 @@ function getOrderRows(results: OrderResult[]) {
   const rows: any[] = [];
 
   for (const item of results) {
+    const accountName = item.matchedAccountLabel
+      ? `${item.matchedAccountLabel} (${item.matchedAccountId || ''})`
+      : item.matchedAccountId || 'Not identified';
+
     if (!item.success || !item.data) {
       rows.push({
         orderId: item.orderId,
+        aliExpressAccount: accountName,
         orderStatus: item.loading ? 'Fetching...' : 'Failed',
         apiResult: item.loading
           ? 'Fetching...'
@@ -301,6 +314,9 @@ function getOrderRows(results: OrderResult[]) {
 
       rows.push({
         orderId: item.orderId,
+
+        // NEW: Account that successfully retrieved this order.
+        aliExpressAccount: accountName,
 
         created: formatOrderDate(order.gmt_create),
         orderStatus: order.order_status || '',
@@ -368,6 +384,7 @@ function getOrderRows(results: OrderResult[]) {
 
 const columns = [
   ['Order ID', 'orderId'],
+  ['AliExpress Account', 'aliExpressAccount'],
   ['Order Created', 'created'],
   ['Order Status', 'orderStatus'],
   ['Payment Date', 'paymentDate'],
@@ -403,7 +420,9 @@ export default function OrderResultsPage() {
 
   const [results, setResults] = useState<OrderResult[]>([]);
   const [pageLoading, setPageLoading] = useState(true);
-  const [orderFilter, setOrderFilter] = useState<'all' | 'late' | 'over7'>('all');
+
+  const [orderFilter, setOrderFilter] =
+    useState<'all' | 'late' | 'over7'>('all');
 
   useEffect(() => {
     let cancelled = false;
@@ -455,10 +474,12 @@ export default function OrderResultsPage() {
 
         setPageLoading(false);
 
+        // Each order starts with the originally selected account.
         for (const order of uniqueOrders) {
           if (cancelled) return;
 
           try {
+            // STEP 1: Retrieve order details.
             const orderResponse = await fetchWithRetry(
               '/api/aliexpress/order-details',
               {
@@ -490,11 +511,22 @@ export default function OrderResultsPage() {
               );
             }
 
+            // The account that actually found the order.
+            const matchedAccountId =
+              orderApi.matchedAccountId || parsed.accountId;
+
+            const matchedAccountLabel =
+              orderApi.matchedAccountLabel ||
+              (matchedAccountId === parsed.accountId
+                ? parsed.accountLabel
+                : matchedAccountId);
+
             if (cancelled) return;
 
             let trackingData: any = undefined;
             let trackingMessage = '';
 
+            // STEP 2: Retrieve tracking using the matched account.
             try {
               const trackingResponse = await fetchWithRetry(
                 '/api/aliexpress/order-tracking',
@@ -503,19 +535,20 @@ export default function OrderResultsPage() {
                   headers: {
                     'Content-Type': 'application/json',
                   },
-                  
                   body: JSON.stringify({
-                    accountId: orderApi.matchedAccountId || parsed.accountId,
+                    accountId: matchedAccountId,
                     orderId: order.orderId,
                     language: 'en_US',
                   }),
-
                 }
               );
 
               const trackingApi = await trackingResponse.json();
 
-              if (!trackingResponse.ok || trackingApi.success !== true) {
+              if (
+                !trackingResponse.ok ||
+                trackingApi.success !== true
+              ) {
                 trackingMessage =
                   trackingApi.message ||
                   `Tracking API failed (${trackingResponse.status})`;
@@ -537,6 +570,7 @@ export default function OrderResultsPage() {
 
             if (cancelled) return;
 
+            // STEP 3: Save order and matched account information.
             setResults((previous) =>
               previous.map((item) =>
                 item.orderId === order.orderId
@@ -547,6 +581,11 @@ export default function OrderResultsPage() {
                       data: orderData,
                       trackingData,
                       trackingMessage,
+
+                      matchedAccountId,
+                      matchedAccountLabel,
+                      usedFallback:
+                        orderApi.usedFallback === true,
                     }
                   : item
               )
@@ -589,15 +628,35 @@ export default function OrderResultsPage() {
   }, []);
 
   const allSpreadsheetRows = getOrderRows(results);
-  const lateRows = allSpreadsheetRows.filter(row => row.deliveryPerformance === 'Late');
-  const over7Rows = allSpreadsheetRows.filter(row =>
-    typeof row.deliveryDaysValue === 'number' && row.deliveryDaysValue > 7
+
+  const lateRows = allSpreadsheetRows.filter(
+    (row) => row.deliveryPerformance === 'Late'
   );
-  const totalOrders = new Set(allSpreadsheetRows.map(row => row.orderId)).size;
-  const lateOrders = new Set(lateRows.map(row => row.orderId)).size;
-  const over7Orders = new Set(over7Rows.map(row => row.orderId)).size;
-  const spreadsheetRows = orderFilter === 'late' ? lateRows
-    : orderFilter === 'over7' ? over7Rows : allSpreadsheetRows;
+
+  const over7Rows = allSpreadsheetRows.filter(
+    (row) =>
+      typeof row.deliveryDaysValue === 'number' &&
+      row.deliveryDaysValue > 7
+  );
+
+  const totalOrders = new Set(
+    allSpreadsheetRows.map((row) => row.orderId)
+  ).size;
+
+  const lateOrders = new Set(
+    lateRows.map((row) => row.orderId)
+  ).size;
+
+  const over7Orders = new Set(
+    over7Rows.map((row) => row.orderId)
+  ).size;
+
+  const spreadsheetRows =
+    orderFilter === 'late'
+      ? lateRows
+      : orderFilter === 'over7'
+        ? over7Rows
+        : allSpreadsheetRows;
 
   if (pageLoading) {
     return (
@@ -612,9 +671,11 @@ export default function OrderResultsPage() {
       <main style={styles.page}>
         <section style={styles.panel}>
           <h2>No extracted orders found</h2>
+
           <p>
             Please upload your Excel file and extract Order IDs first.
           </p>
+
           <a href="/aliexpress/orders">
             Back to Order Management
           </a>
@@ -661,10 +722,14 @@ export default function OrderResultsPage() {
                 Each product appears on its own row.
                 Order and tracking information comes from AliExpress.
               </p>
+
+              <p style={styles.selectedAccount}>
+                Primary account: {extracted.accountLabel || extracted.accountId}
+              </p>
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '20px' }}>
+          <div style={styles.filters}>
             {([
               ['all', `All Orders (${totalOrders})`, '#2563eb'],
               ['late', `Late Orders (${lateOrders})`, '#dc2626'],
@@ -677,8 +742,10 @@ export default function OrderResultsPage() {
                 onClick={() => setOrderFilter(filter)}
                 style={{
                   ...styles.filterButton,
-                  background: orderFilter === filter ? color : '#ffffff',
-                  color: orderFilter === filter ? '#ffffff' : color,
+                  background:
+                    orderFilter === filter ? color : '#ffffff',
+                  color:
+                    orderFilter === filter ? '#ffffff' : color,
                 }}
               >
                 {label}
@@ -687,7 +754,11 @@ export default function OrderResultsPage() {
           </div>
 
           {spreadsheetRows.length === 0 ? (
-            <p>{orderFilter === 'all' ? 'No order results are available.' : 'No orders match this filter.'}</p>
+            <p>
+              {orderFilter === 'all'
+                ? 'No order results are available.'
+                : 'No orders match this filter.'}
+            </p>
           ) : (
             <div style={styles.tableWrapper}>
               <table style={styles.table}>
@@ -713,7 +784,12 @@ export default function OrderResultsPage() {
                       {columns.map(([label, key]) => (
                         <td
                           key={label}
-                          style={styles.td}
+                          style={{
+                            ...styles.td,
+                            ...(key === 'aliExpressAccount'
+                              ? styles.accountCell
+                              : {}),
+                          }}
                           title={String(row[key] ?? '')}
                         >
                           {key === 'storeUrl' && row[key] ? (
@@ -738,6 +814,10 @@ export default function OrderResultsPage() {
                             >
                               {String(row[key] ?? '')}
                             </span>
+                          ) : key === 'aliExpressAccount' ? (
+                            <span style={styles.accountBadge}>
+                              {String(row[key] ?? '')}
+                            </span>
                           ) : (
                             String(row[key] ?? '')
                           )}
@@ -753,13 +833,15 @@ export default function OrderResultsPage() {
           <p style={styles.note}>
             Excel supplies only the AliExpress Order IDs.
             Order, product, store, payment and tracking information
-            is retrieved from AliExpress. Delivery is Late only
-            when the confirmed delivery timestamp is more than
-            10 full days after the order creation timestamp.
-            Tracking information unavailable from AliExpress
-            does not cause the order details to be discarded.
-            Tax and discount columns are excluded.
-            Shipping Fee Paid uses only actual_shipping_fee.amount.
+            is retrieved from AliExpress. The AliExpress Account
+            column shows the account that successfully retrieved
+            each order. Delivery is Late only when the confirmed
+            delivery timestamp is more than 10 full days after
+            the order creation timestamp. Tracking information
+            unavailable from AliExpress does not cause the order
+            details to be discarded. Tax and discount columns
+            are excluded. Shipping Fee Paid uses only
+            actual_shipping_fee.amount.
           </p>
         </section>
       </div>
@@ -806,6 +888,13 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: '14px',
   },
 
+  selectedAccount: {
+    color: '#334155',
+    fontSize: '13px',
+    fontWeight: 600,
+    marginTop: '10px',
+  },
+
   backButton: {
     background: '#fff',
     border: '1px solid #dce2eb',
@@ -838,6 +927,13 @@ const styles: Record<string, React.CSSProperties> = {
     marginBottom: '18px',
   },
 
+  filters: {
+    display: 'flex',
+    gap: '10px',
+    flexWrap: 'wrap',
+    marginBottom: '20px',
+  },
+
   filterButton: {
     padding: '10px 16px',
     border: '1px solid #dce2eb',
@@ -857,7 +953,7 @@ const styles: Record<string, React.CSSProperties> = {
 
   table: {
     width: '100%',
-    minWidth: '2200px',
+    minWidth: '2400px',
     borderCollapse: 'collapse',
     fontSize: '13px',
     whiteSpace: 'nowrap',
@@ -892,9 +988,26 @@ const styles: Record<string, React.CSSProperties> = {
     textOverflow: 'ellipsis',
   },
 
+  accountCell: {
+    minWidth: '190px',
+    maxWidth: '260px',
+  },
+
+  accountBadge: {
+    display: 'inline-block',
+    background: '#eff6ff',
+    color: '#1d4ed8',
+    border: '1px solid #bfdbfe',
+    borderRadius: '6px',
+    padding: '5px 9px',
+    fontWeight: 600,
+    fontSize: '12px',
+  },
+
   note: {
     color: '#64748b',
     fontSize: '12px',
     marginTop: '15px',
+    lineHeight: 1.7,
   },
 };
