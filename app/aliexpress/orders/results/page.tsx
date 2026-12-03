@@ -503,11 +503,13 @@ export default function OrderResultsPage() {
                   headers: {
                     'Content-Type': 'application/json',
                   },
+                  
                   body: JSON.stringify({
-                    accountId: parsed.accountId,
+                    accountId: orderApi.matchedAccountId || parsed.accountId,
                     orderId: order.orderId,
                     language: 'en_US',
                   }),
+
                 }
               );
 
