@@ -56,6 +56,27 @@ function getExactOrderId(
   return String(value).trim();
 }
 
+// NEW: Split multiple Order IDs separated by - or --.
+function splitAliExpressOrderIds(value: string): string[] {
+  const trimmedValue = value.trim();
+
+  if (!trimmedValue) {
+    return [];
+  }
+
+  const orderIds = trimmedValue
+    .split(/\s*-+\s*/)
+    .map((id) => id.trim());
+
+  if (orderIds.some((id) => !id)) {
+    throw new Error(
+      `Invalid AliExpress Order ID format: "${value}". Check for an empty ID between hyphens.`
+    );
+  }
+
+  return orderIds;
+}
+
 function parseExcelDate(value: unknown, fallbackYear: number): string | null {
   if (value instanceof Date && !isNaN(value.getTime())) {
     return [
@@ -284,42 +305,48 @@ export default function AliExpressOrdersPage() {
 
         // Get the original cell value for Excel files.
         // CSV values are read as text.
-        const orderId = isCsv
+        const rawOrderId = isCsv
           ? String(originalRow[orderIdIndex] ?? '').trim()
           : getExactOrderId(worksheet, index, orderIdIndex);
 
-        if (!orderId) continue;
+        if (!rawOrderId) continue;
 
-        // Validate that the ID contains digits only.
-        if (!/^\d+$/.test(orderId)) {
-          throw new Error(
-            `Invalid AliExpress Order ID in row ${index + 1}: ${orderId}`
-          );
-        }
+        // Split one cell into one or more individual Order IDs.
+        const orderIds = splitAliExpressOrderIds(rawOrderId);
 
-        // Preserve the original row.
-        const cells = [...originalRow];
+        // Process every ID separately.
+        for (const orderId of orderIds) {
+          // Validate each individual ID.
+          if (!/^\d+$/.test(orderId)) {
+            throw new Error(
+              `Invalid AliExpress Order ID in row ${index + 1}: ${orderId}`
+            );
+          }
 
-        // Keep the order ID as a string.
-        cells[orderIdIndex] = orderId;
+          // Preserve the original Excel row.
+          const cells = [...originalRow];
 
-        while (cells.length < columns.length) {
-          cells.push('');
-        }
+          // Store this individual Order ID as a string.
+          cells[orderIdIndex] = orderId;
 
-        matchingRows.push({
-          excelRowNumber: index + 1,
-          cells,
-          orderId,
-          date: orderDate,
-        });
+          while (cells.length < columns.length) {
+            cells.push('');
+          }
 
-        // Only request each unique AliExpress ID once.
-        if (!uniqueOrders.has(orderId)) {
-          uniqueOrders.set(orderId, {
+          matchingRows.push({
+            excelRowNumber: index + 1,
+            cells,
             orderId,
             date: orderDate,
           });
+
+          // Only request each unique AliExpress ID once.
+          if (!uniqueOrders.has(orderId)) {
+            uniqueOrders.set(orderId, {
+              orderId,
+              date: orderDate,
+            });
+          }
         }
       }
 
@@ -508,7 +535,8 @@ export default function AliExpressOrdersPage() {
 
         <p className={styles.mutedText}>
           Your original file rows and columns will be preserved. Each unique
-          AliExpress order ID will be retrieved once.
+          AliExpress order ID will be retrieved once. Multiple IDs separated
+          by hyphens will be processed separately.
         </p>
 
         <p>
