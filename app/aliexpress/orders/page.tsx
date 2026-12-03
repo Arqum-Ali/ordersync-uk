@@ -46,7 +46,7 @@ function getExactOrderId(
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) {
       throw new Error(
-        `AliExpress Order ID in row ${rowIndex + 1} is stored as an unsafe number. The ID may have been rounded. Please upload the original ID stored as text.`
+        `Order ID in row ${rowIndex + 1} is an unsafe number.`
       );
     }
 
@@ -56,7 +56,7 @@ function getExactOrderId(
   return String(value).trim();
 }
 
-// NEW: Split multiple Order IDs separated by - or --.
+// Split multiple AliExpress Order IDs separated by - or --.
 function splitAliExpressOrderIds(value: string): string[] {
   const trimmedValue = value.trim();
 
@@ -69,15 +69,16 @@ function splitAliExpressOrderIds(value: string): string[] {
     .map((id) => id.trim());
 
   if (orderIds.some((id) => !id)) {
-    throw new Error(
-      `Invalid AliExpress Order ID format: "${value}". Check for an empty ID between hyphens.`
-    );
+    throw new Error('Empty Order ID found between separators.');
   }
 
   return orderIds;
 }
 
-function parseExcelDate(value: unknown, fallbackYear: number): string | null {
+function parseExcelDate(
+  value: unknown,
+  fallbackYear: number
+): string | null {
   if (value instanceof Date && !isNaN(value.getTime())) {
     return [
       value.getFullYear(),
@@ -97,6 +98,7 @@ function parseExcelDate(value: unknown, fallbackYear: number): string | null {
   }
 
   const text = String(value ?? '').trim();
+
   if (!text) return null;
 
   let match = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
@@ -125,7 +127,10 @@ function parseExcelDate(value: unknown, fallbackYear: number): string | null {
   match = text.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,})[-/\s](\d{2,4})$/);
 
   if (match) {
-    const month = monthNames.indexOf(match[2].slice(0, 3).toLowerCase());
+    const month = monthNames.indexOf(
+      match[2].slice(0, 3).toLowerCase()
+    );
+
     let year = Number(match[3]);
 
     if (year < 100) {
@@ -142,7 +147,9 @@ function parseExcelDate(value: unknown, fallbackYear: number): string | null {
   match = text.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,})$/);
 
   if (match) {
-    const month = monthNames.indexOf(match[2].slice(0, 3).toLowerCase());
+    const month = monthNames.indexOf(
+      match[2].slice(0, 3).toLowerCase()
+    );
 
     if (month !== -1) {
       return `${fallbackYear}-${String(month + 1).padStart(2, '0')}-${String(
@@ -228,7 +235,9 @@ export default function AliExpressOrdersPage() {
       const firstSheetName = workbook.SheetNames[0];
 
       if (!firstSheetName) {
-        throw new Error('The uploaded file does not contain readable data.');
+        throw new Error(
+          'The uploaded file does not contain readable data.'
+        );
       }
 
       const worksheet = workbook.Sheets[firstSheetName];
@@ -288,65 +297,115 @@ export default function AliExpressOrdersPage() {
       const uniqueOrders = new Map<string, ExtractedOrder>();
 
       let matchingDateRows = 0;
+      let skippedRows = 0;
 
+      // Process each Excel row independently.
       for (let index = 1; index < matrix.length; index++) {
-        const originalRow = matrix[index];
+        try {
+          const originalRow = matrix[index];
 
-        const orderDate = parseExcelDate(
-          originalRow[dateIndex],
-          Number(startDate.substring(0, 4))
-        );
+          const orderDate = parseExcelDate(
+            originalRow[dateIndex],
+            Number(startDate.substring(0, 4))
+          );
 
-        if (!orderDate || orderDate < startDate || orderDate > endDate) {
-          continue;
-        }
+          // Skip rows outside the selected date range.
+          if (
+            !orderDate ||
+            orderDate < startDate ||
+            orderDate > endDate
+          ) {
+            continue;
+          }
 
-        matchingDateRows++;
+          matchingDateRows++;
 
-        // Get the original cell value for Excel files.
-        // CSV values are read as text.
-        const rawOrderId = isCsv
-          ? String(originalRow[orderIdIndex] ?? '').trim()
-          : getExactOrderId(worksheet, index, orderIdIndex);
+          // Get the original cell value.
+          const rawOrderId = isCsv
+            ? String(originalRow[orderIdIndex] ?? '').trim()
+            : getExactOrderId(
+                worksheet,
+                index,
+                orderIdIndex
+              );
 
-        if (!rawOrderId) continue;
-
-        // Split one cell into one or more individual Order IDs.
-        const orderIds = splitAliExpressOrderIds(rawOrderId);
-
-        // Process every ID separately.
-        for (const orderId of orderIds) {
-          // Validate each individual ID.
-          if (!/^\d+$/.test(orderId)) {
-            throw new Error(
-              `Invalid AliExpress Order ID in row ${index + 1}: ${orderId}`
+          // Skip empty IDs.
+          if (!rawOrderId) {
+            skippedRows++;
+            console.warn(
+              `Skipping row ${index + 1}: Empty Order ID.`
             );
+            continue;
           }
 
-          // Preserve the original Excel row.
-          const cells = [...originalRow];
+          let orderIds: string[];
 
-          // Store this individual Order ID as a string.
-          cells[orderIdIndex] = orderId;
+          try {
+            orderIds = splitAliExpressOrderIds(rawOrderId);
+          } catch (error) {
+            skippedRows++;
 
-          while (cells.length < columns.length) {
-            cells.push('');
+            console.warn(
+              `Skipping row ${index + 1}: Invalid Order ID format.`,
+              error
+            );
+
+            continue;
           }
 
-          matchingRows.push({
-            excelRowNumber: index + 1,
-            cells,
-            orderId,
-            date: orderDate,
-          });
+          // If any ID in this row is invalid, skip the whole row.
+          if (
+            orderIds.length === 0 ||
+            orderIds.some((id) => !/^\d+$/.test(id))
+          ) {
+            skippedRows++;
 
-          // Only request each unique AliExpress ID once.
-          if (!uniqueOrders.has(orderId)) {
-            uniqueOrders.set(orderId, {
+            console.warn(
+              `Skipping row ${index + 1}: Invalid Order ID.`,
+              rawOrderId
+            );
+
+            continue;
+          }
+
+          // Process each valid ID separately.
+          for (const orderId of orderIds) {
+            const cells = [...originalRow];
+
+            cells[orderIdIndex] = orderId;
+
+            while (cells.length < columns.length) {
+              cells.push('');
+            }
+
+            matchingRows.push({
+              excelRowNumber: index + 1,
+              cells,
               orderId,
               date: orderDate,
             });
+
+            // Only request each unique AliExpress ID once.
+            if (!uniqueOrders.has(orderId)) {
+              uniqueOrders.set(orderId, {
+                orderId,
+                date: orderDate,
+              });
+            }
           }
+
+        } catch (rowError) {
+          // Skip this row and continue with the next one.
+          skippedRows++;
+
+          console.warn(
+            `Skipping Excel row ${index + 1}:`,
+            rowError instanceof Error
+              ? rowError.message
+              : String(rowError)
+          );
+
+          continue;
         }
       }
 
@@ -354,22 +413,29 @@ export default function AliExpressOrdersPage() {
 
       if (matchingRows.length === 0) {
         throw new Error(
-          'No orders with AliExpress order IDs were found in the selected date range.'
+          `No valid AliExpress Order IDs were found in the selected date range. ${skippedRows} rows were skipped.`
         );
       }
 
       const savedResults = {
         accountId: selectedAccount,
+
         accountLabel:
           accounts.find(
-            (account) => account.aliexpress_user_id === selectedAccount
+            (account) =>
+              account.aliexpress_user_id === selectedAccount
           )?.account_label || selectedAccount,
+
         fileName: file.name,
         sheetName: firstSheetName,
         startDate,
         endDate,
+
         matchingDateRows,
         rowsWithOrderIds: matchingRows.length,
+        uniqueOrderCount: extractedOrders.length,
+        skippedRows,
+
         columns,
         trackingIndex,
         statusIndex,
@@ -382,10 +448,20 @@ export default function AliExpressOrdersPage() {
         JSON.stringify(savedResults)
       );
 
+      console.log('AliExpress extraction completed:', {
+        dateRows: matchingDateRows,
+        extractedRows: matchingRows.length,
+        uniqueOrders: extractedOrders.length,
+        skippedRows,
+      });
+
       window.location.href = '/aliexpress/orders/results';
+
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Could not read the uploaded file.'
+        err instanceof Error
+          ? err.message
+          : 'Could not read the uploaded file.'
       );
     } finally {
       setProcessing(false);
@@ -402,7 +478,9 @@ export default function AliExpressOrdersPage() {
   return (
     <main className={styles.page}>
       <section className={styles.panel}>
-        <div className={styles.eyebrow}>ALIEXPRESS INTEGRATION</div>
+        <div className={styles.eyebrow}>
+          ALIEXPRESS INTEGRATION
+        </div>
 
         <h1>Order Management</h1>
 
@@ -459,23 +537,33 @@ export default function AliExpressOrdersPage() {
 
           <div className={styles.dateGrid}>
             <div>
-              <label className={styles.fieldLabel}>Start Date</label>
+              <label className={styles.fieldLabel}>
+                Start Date
+              </label>
+
               <input
                 className={styles.dateInput}
                 type="date"
                 value={startDate}
-                onChange={(event) => setStartDate(event.target.value)}
+                onChange={(event) =>
+                  setStartDate(event.target.value)
+                }
               />
             </div>
 
             <div>
-              <label className={styles.fieldLabel}>End Date</label>
+              <label className={styles.fieldLabel}>
+                End Date
+              </label>
+
               <input
                 className={styles.dateInput}
                 type="date"
                 min={startDate || undefined}
                 value={endDate}
-                onChange={(event) => setEndDate(event.target.value)}
+                onChange={(event) =>
+                  setEndDate(event.target.value)
+                }
               />
             </div>
           </div>
@@ -527,20 +615,26 @@ export default function AliExpressOrdersPage() {
           onClick={extractOrders}
           style={{
             opacity: canContinue && !processing ? 1 : 0.5,
-            cursor: canContinue && !processing ? 'pointer' : 'not-allowed',
+            cursor:
+              canContinue && !processing
+                ? 'pointer'
+                : 'not-allowed',
           }}
         >
           {processing ? 'Reading File...' : 'Extract Order IDs'}
         </button>
 
         <p className={styles.mutedText}>
-          Your original file rows and columns will be preserved. Each unique
-          AliExpress order ID will be retrieved once. Multiple IDs separated
-          by hyphens will be processed separately.
+          Your original file rows and columns will be preserved.
+          Multiple Order IDs separated by - or -- are processed separately.
+          Invalid or unreadable rows are skipped automatically.
+          Each unique AliExpress Order ID is retrieved only once.
         </p>
 
         <p>
-          <Link href="/aliexpress/orders/results">View Previous Results</Link>
+          <Link href="/aliexpress/orders/results">
+            View Previous Results
+          </Link>
         </p>
       </section>
     </main>
