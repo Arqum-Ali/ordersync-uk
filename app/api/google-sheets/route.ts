@@ -13,8 +13,12 @@ export async function GET(req: NextRequest) {
     const key = process.env.SKU_INSPECTOR_KEY;
 
     if (!url || !key) {
-      throw new Error(
-        "Google Sheets environment variables are missing."
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Google Sheets environment variables are missing.",
+        },
+        { status: 500 }
       );
     }
 
@@ -24,6 +28,7 @@ export async function GET(req: NextRequest) {
     const sheetName =
       req.nextUrl.searchParams.get("sheetName");
 
+    // Validate requested action
     const allowedActions = ["listSheets", "getData"];
 
     if (!allowedActions.includes(action)) {
@@ -46,6 +51,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // Build Google Apps Script URL
     const appsScriptUrl = new URL(url);
 
     appsScriptUrl.searchParams.set("action", action);
@@ -55,20 +61,48 @@ export async function GET(req: NextRequest) {
       appsScriptUrl.searchParams.set("sheetName", sheetName);
     }
 
+    // Request data from Google Apps Script
     const response = await fetch(appsScriptUrl.toString(), {
       method: "GET",
       cache: "no-store",
       redirect: "follow",
     });
 
-    const data = await response.json();
+    // Read response as text first
+    const responseText = await response.text();
 
-    if (!response.ok || !data.success) {
-      throw new Error(
-        data.message || "Google Sheets request failed."
+    let data;
+
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Google Apps Script returned invalid JSON.",
+          upstreamStatus: response.status,
+          responsePreview: responseText.substring(0, 500),
+        },
+        { status: 502 }
       );
     }
 
+    // Return actual Google Apps Script error for diagnosis
+    if (!response.ok || !data.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Google Apps Script returned an error.",
+          requestedAction: action,
+          requestedSheet: sheetName,
+          upstreamStatus: response.status,
+          upstreamResponse: data,
+        },
+        { status: 502 }
+      );
+    }
+
+    // Successful response
     return NextResponse.json(data);
 
   } catch (error) {
