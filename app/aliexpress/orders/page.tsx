@@ -2,7 +2,6 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import Link from 'next/link';
 import styles from './orders.module.css';
 
@@ -11,6 +10,11 @@ type AliExpressAccount = {
   aliexpress_user_id: string;
   connection_status: string;
   access_token_expires_at: string;
+};
+
+type GoogleSheet = {
+  name: string;
+  sheetId: number;
 };
 
 type ExtractedOrder = {
@@ -24,45 +28,10 @@ function normalizeHeader(value: unknown): string {
     .replace(/[^a-z0-9]/g, '');
 }
 
-// Read the original Excel cell value to avoid scientific notation.
-function getExactOrderId(
-  worksheet: XLSX.WorkSheet,
-  rowIndex: number,
-  columnIndex: number
-): string {
-  const address = XLSX.utils.encode_cell({
-    r: rowIndex,
-    c: columnIndex,
-  });
-
-  const cell = worksheet[address];
-
-  if (!cell || cell.v === undefined || cell.v === null) {
-    return '';
-  }
-
-  const value = cell.v;
-
-  if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value)) {
-      throw new Error(
-        `Order ID in row ${rowIndex + 1} is an unsafe number.`
-      );
-    }
-
-    return value.toFixed(0);
-  }
-
-  return String(value).trim();
-}
-
-// Split multiple AliExpress Order IDs separated by - or --.
 function splitAliExpressOrderIds(value: string): string[] {
   const trimmedValue = value.trim();
 
-  if (!trimmedValue) {
-    return [];
-  }
+  if (!trimmedValue) return [];
 
   const orderIds = trimmedValue
     .split(/\s*-+\s*/)
@@ -75,48 +44,26 @@ function splitAliExpressOrderIds(value: string): string[] {
   return orderIds;
 }
 
-function parseExcelDate(
+function parseSheetDate(
   value: unknown,
   fallbackYear: number
 ): string | null {
-  if (value instanceof Date && !isNaN(value.getTime())) {
-    return [
-      value.getFullYear(),
-      String(value.getMonth() + 1).padStart(2, '0'),
-      String(value.getDate()).padStart(2, '0'),
-    ].join('-');
-  }
-
-  if (typeof value === 'number') {
-    const parsed = XLSX.SSF.parse_date_code(value);
-
-    if (parsed) {
-      return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(
-        parsed.d
-      ).padStart(2, '0')}`;
-    }
-  }
-
   const text = String(value ?? '').trim();
 
   if (!text) return null;
 
-  let match = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  // Format: 2026-12-01 or 2026/12/01
+  let match = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
 
   if (match) {
-    return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(
-      2,
-      '0'
-    )}`;
+    return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
   }
 
+  // Format: 01/12/2026 or 01-12-2026
   match = text.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
 
   if (match) {
-    return `${match[3]}-${match[2].padStart(2, '0')}-${match[1].padStart(
-      2,
-      '0'
-    )}`;
+    return `${match[3]}-${match[2].padStart(2, '0')}-${match[1].padStart(2, '0')}`;
   }
 
   const monthNames = [
@@ -124,13 +71,11 @@ function parseExcelDate(
     'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
   ];
 
-  match = text.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,})[-/\s](\d{2,4})$/);
+  // Format: 1 Dec 2026
+  match = text.match(/^(\d{1,2})[-/\s]+([A-Za-z]{3,})[-/\s]+(\d{2,4})$/);
 
   if (match) {
-    const month = monthNames.indexOf(
-      match[2].slice(0, 3).toLowerCase()
-    );
-
+    const month = monthNames.indexOf(match[2].slice(0, 3).toLowerCase());
     let year = Number(match[3]);
 
     if (year < 100) {
@@ -138,23 +83,18 @@ function parseExcelDate(
     }
 
     if (month !== -1) {
-      return `${year}-${String(month + 1).padStart(2, '0')}-${String(
-        Number(match[1])
-      ).padStart(2, '0')}`;
+      return `${year}-${String(month + 1).padStart(2, '0')}-${String(Number(match[1])).padStart(2, '0')}`;
     }
   }
 
-  match = text.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,})$/);
+  // Format: 1 Dec (year taken from selected start date)
+  match = text.match(/^(\d{1,2})[-/\s]+([A-Za-z]{3,})$/);
 
   if (match) {
-    const month = monthNames.indexOf(
-      match[2].slice(0, 3).toLowerCase()
-    );
+    const month = monthNames.indexOf(match[2].slice(0, 3).toLowerCase());
 
     if (month !== -1) {
-      return `${fallbackYear}-${String(month + 1).padStart(2, '0')}-${String(
-        Number(match[1])
-      ).padStart(2, '0')}`;
+      return `${fallbackYear}-${String(month + 1).padStart(2, '0')}-${String(Number(match[1])).padStart(2, '0')}`;
     }
   }
 
@@ -164,13 +104,19 @@ function parseExcelDate(
 export default function AliExpressOrdersPage() {
   const [accounts, setAccounts] = useState<AliExpressAccount[]>([]);
   const [selectedAccount, setSelectedAccount] = useState('');
+
+  const [sheets, setSheets] = useState<GoogleSheet[]>([]);
+  const [selectedSheet, setSelectedSheet] = useState('');
+
   const [loading, setLoading] = useState(true);
+  const [loadingSheets, setLoadingSheets] = useState(true);
   const [error, setError] = useState('');
-  const [file, setFile] = useState<File | null>(null);
+
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [processing, setProcessing] = useState(false);
 
+  // Load AliExpress accounts.
   useEffect(() => {
     async function loadAccounts() {
       try {
@@ -181,7 +127,7 @@ export default function AliExpressOrdersPage() {
         const data = await response.json();
 
         if (!response.ok || !data.success) {
-          throw new Error(data.message || 'Could not load accounts');
+          throw new Error(data.message || 'Could not load accounts.');
         }
 
         setAccounts(data.accounts || []);
@@ -191,7 +137,7 @@ export default function AliExpressOrdersPage() {
         }
       } catch (err) {
         setError(
-          err instanceof Error ? err.message : 'Could not load accounts'
+          err instanceof Error ? err.message : 'Could not load accounts.'
         );
       } finally {
         setLoading(false);
@@ -201,60 +147,89 @@ export default function AliExpressOrdersPage() {
     loadAccounts();
   }, []);
 
+  // Load worksheet tabs from Google Sheets.
+  async function loadSheets() {
+    setLoadingSheets(true);
+    setError('');
+
+    try {
+      const response = await fetch(
+        '/api/google-sheets?action=listSheets',
+        { cache: 'no-store' }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || 'Could not load Google worksheets.');
+      }
+
+      const availableSheets: GoogleSheet[] = data.sheets || [];
+
+      setSheets(availableSheets);
+
+      // Select Betelbee Nov by default if it exists.
+      const defaultSheet = availableSheets.find(
+        (sheet) => sheet.name === 'Betelbee Nov'
+      );
+
+      if (defaultSheet) {
+        setSelectedSheet(defaultSheet.name);
+      } else if (availableSheets.length > 0) {
+        setSelectedSheet(availableSheets[0].name);
+      } else {
+        setSelectedSheet('');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not load Google worksheets.'
+      );
+    } finally {
+      setLoadingSheets(false);
+    }
+  }
+
+  useEffect(() => {
+    loadSheets();
+  }, []);
+
+  // Read the selected Google worksheet and extract orders.
   async function extractOrders() {
-    if (!file || !startDate || !endDate || !selectedAccount) return;
+    if (!selectedSheet || !startDate || !endDate || !selectedAccount) {
+      return;
+    }
+
+    if (startDate > endDate) {
+      setError('The start date cannot be after the end date.');
+      return;
+    }
 
     setProcessing(true);
     setError('');
 
     try {
-      const buffer = await file.arrayBuffer();
-      const isCsv = file.name.toLowerCase().endsWith('.csv');
-
-      let workbook: XLSX.WorkBook;
-
-      if (isCsv) {
-        // Read CSV as text so long order IDs remain strings.
-        let csvText = new TextDecoder('utf-8').decode(buffer);
-
-        // Remove UTF-8 BOM if present.
-        csvText = csvText.replace(/^\uFEFF/, '');
-
-        workbook = XLSX.read(csvText, {
-          type: 'string',
-          raw: true,
-          cellDates: false,
-        });
-      } else {
-        workbook = XLSX.read(buffer, {
-          type: 'array',
-          cellDates: true,
-        });
-      }
-
-      const firstSheetName = workbook.SheetNames[0];
-
-      if (!firstSheetName) {
-        throw new Error(
-          'The uploaded file does not contain readable data.'
-        );
-      }
-
-      const worksheet = workbook.Sheets[firstSheetName];
-
-      const matrix = XLSX.utils.sheet_to_json(worksheet, {
-        header: 1,
-        defval: '',
-        raw: true,
-      }) as unknown[][];
-
-      if (matrix.length < 2) {
-        throw new Error('The uploaded file has no order data.');
-      }
-
-      const originalHeaders = matrix[0].map((value) =>
-        String(value ?? '').trim()
+      const response = await fetch(
+        `/api/google-sheets?action=getData&sheetName=${encodeURIComponent(selectedSheet)}`,
+        { cache: 'no-store' }
       );
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || 'Could not read the selected worksheet.');
+      }
+
+      const originalHeaders: string[] = (data.headers || []).map(
+        (header: unknown) => String(header ?? '').trim()
+      );
+
+      const rows: string[][] = data.rows || [];
+
+      if (!originalHeaders.length || !rows.length) {
+        throw new Error('The selected worksheet has no order data.');
+      }
 
       const headers = originalHeaders.map(normalizeHeader);
 
@@ -269,10 +244,9 @@ export default function AliExpressOrdersPage() {
         throw new Error('Could not find the "Ali Express order ID" column.');
       }
 
-      // Preserve every original column.
+      // Preserve the original spreadsheet columns.
       const columns = [...originalHeaders];
 
-      // Add Tracking and Status columns if they do not exist.
       let trackingIndex = headers.indexOf('tracking');
 
       if (trackingIndex === -1) {
@@ -299,17 +273,18 @@ export default function AliExpressOrdersPage() {
       let matchingDateRows = 0;
       let skippedRows = 0;
 
-      // Process each Excel row independently.
-      for (let index = 1; index < matrix.length; index++) {
-        try {
-          const originalRow = matrix[index];
+      const fallbackYear = Number(startDate.substring(0, 4));
 
-          const orderDate = parseExcelDate(
+      for (let index = 0; index < rows.length; index++) {
+        try {
+          const originalRow = rows[index] || [];
+
+          const orderDate = parseSheetDate(
             originalRow[dateIndex],
-            Number(startDate.substring(0, 4))
+            fallbackYear
           );
 
-          // Skip rows outside the selected date range.
+          // Ignore rows outside the selected date range.
           if (
             !orderDate ||
             orderDate < startDate ||
@@ -320,21 +295,12 @@ export default function AliExpressOrdersPage() {
 
           matchingDateRows++;
 
-          // Get the original cell value.
-          const rawOrderId = isCsv
-            ? String(originalRow[orderIdIndex] ?? '').trim()
-            : getExactOrderId(
-                worksheet,
-                index,
-                orderIdIndex
-              );
+          const rawOrderId = String(
+            originalRow[orderIdIndex] ?? ''
+          ).trim();
 
-          // Skip empty IDs.
           if (!rawOrderId) {
             skippedRows++;
-            console.warn(
-              `Skipping row ${index + 1}: Empty Order ID.`
-            );
             continue;
           }
 
@@ -342,33 +308,20 @@ export default function AliExpressOrdersPage() {
 
           try {
             orderIds = splitAliExpressOrderIds(rawOrderId);
-          } catch (error) {
+          } catch {
             skippedRows++;
-
-            console.warn(
-              `Skipping row ${index + 1}: Invalid Order ID format.`,
-              error
-            );
-
             continue;
           }
 
-          // If any ID in this row is invalid, skip the whole row.
+          // Only accept numeric AliExpress order IDs.
           if (
             orderIds.length === 0 ||
             orderIds.some((id) => !/^\d+$/.test(id))
           ) {
             skippedRows++;
-
-            console.warn(
-              `Skipping row ${index + 1}: Invalid Order ID.`,
-              rawOrderId
-            );
-
             continue;
           }
 
-          // Process each valid ID separately.
           for (const orderId of orderIds) {
             const cells = [...originalRow];
 
@@ -379,13 +332,13 @@ export default function AliExpressOrdersPage() {
             }
 
             matchingRows.push({
-              excelRowNumber: index + 1,
+              excelRowNumber: index + 2,
               cells,
               orderId,
               date: orderDate,
             });
 
-            // Only request each unique AliExpress ID once.
+            // Each unique order ID is only requested once.
             if (!uniqueOrders.has(orderId)) {
               uniqueOrders.set(orderId, {
                 orderId,
@@ -393,19 +346,13 @@ export default function AliExpressOrdersPage() {
               });
             }
           }
-
         } catch (rowError) {
-          // Skip this row and continue with the next one.
           skippedRows++;
 
           console.warn(
-            `Skipping Excel row ${index + 1}:`,
-            rowError instanceof Error
-              ? rowError.message
-              : String(rowError)
+            `Skipping Google Sheet row ${index + 2}:`,
+            rowError
           );
-
-          continue;
         }
       }
 
@@ -422,12 +369,12 @@ export default function AliExpressOrdersPage() {
 
         accountLabel:
           accounts.find(
-            (account) =>
-              account.aliexpress_user_id === selectedAccount
+            (account) => account.aliexpress_user_id === selectedAccount
           )?.account_label || selectedAccount,
 
-        fileName: file.name,
-        sheetName: firstSheetName,
+        fileName: `Google Sheets - ${selectedSheet}`,
+        sheetName: selectedSheet,
+
         startDate,
         endDate,
 
@@ -439,6 +386,7 @@ export default function AliExpressOrdersPage() {
         columns,
         trackingIndex,
         statusIndex,
+
         rows: matchingRows,
         orders: extractedOrders,
       };
@@ -449,6 +397,7 @@ export default function AliExpressOrdersPage() {
       );
 
       console.log('AliExpress extraction completed:', {
+        sheetName: selectedSheet,
         dateRows: matchingDateRows,
         extractedRows: matchingRows.length,
         uniqueOrders: extractedOrders.length,
@@ -456,12 +405,11 @@ export default function AliExpressOrdersPage() {
       });
 
       window.location.href = '/aliexpress/orders/results';
-
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : 'Could not read the uploaded file.'
+          : 'Could not read the Google worksheet.'
       );
     } finally {
       setProcessing(false);
@@ -470,7 +418,7 @@ export default function AliExpressOrdersPage() {
 
   const canContinue =
     selectedAccount &&
-    file &&
+    selectedSheet &&
     startDate &&
     endDate &&
     startDate <= endDate;
@@ -485,17 +433,16 @@ export default function AliExpressOrdersPage() {
         <h1>Order Management</h1>
 
         <p className={styles.intro}>
-          Select your account, choose a date range and upload your Excel or CSV file.
+          Select your account, choose a Google worksheet and date range.
         </p>
 
+        {/* Account selection */}
         <div className={styles.section}>
           <strong className={styles.sectionTitle}>
             1. Select AliExpress Account
           </strong>
 
           {loading && <p>Loading accounts...</p>}
-
-          {error && <p style={{ color: 'red' }}>{error}</p>}
 
           {!loading && !error && accounts.length === 0 && (
             <p>No connected accounts. Please authorize an account first.</p>
@@ -530,9 +477,53 @@ export default function AliExpressOrdersPage() {
           ))}
         </div>
 
+        {/* Google worksheet selection */}
         <div className={styles.section}>
           <strong className={styles.sectionTitle}>
-            2. Select Date Range
+            2. Select Google Worksheet
+          </strong>
+
+          {loadingSheets ? (
+            <p>Loading Google worksheets...</p>
+          ) : (
+            <>
+              <select
+                className={styles.dateInput}
+                value={selectedSheet}
+                onChange={(event) => setSelectedSheet(event.target.value)}
+                disabled={sheets.length === 0}
+              >
+                {sheets.length === 0 && (
+                  <option value="">No worksheets found</option>
+                )}
+
+                {sheets.map((sheet) => (
+                  <option key={sheet.sheetId} value={sheet.name}>
+                    {sheet.name}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={loadSheets}
+                disabled={loadingSheets}
+                style={{ marginTop: '10px' }}
+              >
+                Refresh worksheets
+              </button>
+            </>
+          )}
+
+          <p className={styles.mutedText}>
+            Select the worksheet containing your customer orders.
+          </p>
+        </div>
+
+        {/* Date selection */}
+        <div className={styles.section}>
+          <strong className={styles.sectionTitle}>
+            3. Select Date Range
           </strong>
 
           <div className={styles.dateGrid}>
@@ -545,9 +536,7 @@ export default function AliExpressOrdersPage() {
                 className={styles.dateInput}
                 type="date"
                 value={startDate}
-                onChange={(event) =>
-                  setStartDate(event.target.value)
-                }
+                onChange={(event) => setStartDate(event.target.value)}
               />
             </div>
 
@@ -561,9 +550,7 @@ export default function AliExpressOrdersPage() {
                 type="date"
                 min={startDate || undefined}
                 value={endDate}
-                onChange={(event) =>
-                  setEndDate(event.target.value)
-                }
+                onChange={(event) => setEndDate(event.target.value)}
               />
             </div>
           </div>
@@ -573,59 +560,33 @@ export default function AliExpressOrdersPage() {
           </p>
         </div>
 
-        <div className={styles.section}>
-          <strong className={styles.sectionTitle}>
-            3. Upload Excel or CSV File
-          </strong>
-
-          <label className={styles.uploadBox}>
-            <span className={styles.uploadIcon}>📄</span>
-
-            <span className={styles.uploadText}>
-              Click here to select your Excel or CSV file
-            </span>
-
-            <span className={styles.uploadHint}>
-              Supported formats: .xlsx, .xls and .csv
-            </span>
-
-            <input
-              className={styles.fileInput}
-              type="file"
-              accept=".xlsx,.xls,.csv,text/csv"
-              onChange={(event) =>
-                setFile(event.target.files?.[0] || null)
-              }
-            />
-          </label>
-
-          {file && (
-            <p className={styles.selectedFile}>
-              Selected file: {file.name}
-            </p>
-          )}
-        </div>
-
-        {error && <p style={{ color: 'red' }}>{error}</p>}
+        {error && (
+          <p style={{ color: 'red' }}>
+            {error}
+          </p>
+        )}
 
         <button
           type="button"
           className={styles.primaryButton}
-          disabled={!canContinue || processing}
+          disabled={!canContinue || processing || loadingSheets || loading}
           onClick={extractOrders}
           style={{
-            opacity: canContinue && !processing ? 1 : 0.5,
+            opacity:
+              canContinue && !processing && !loadingSheets && !loading
+                ? 1
+                : 0.5,
             cursor:
-              canContinue && !processing
+              canContinue && !processing && !loadingSheets && !loading
                 ? 'pointer'
                 : 'not-allowed',
           }}
         >
-          {processing ? 'Reading File...' : 'Extract Order IDs'}
+          {processing ? 'Reading Google Sheet...' : 'Extract Order IDs'}
         </button>
 
         <p className={styles.mutedText}>
-          Your original file rows and columns will be preserved.
+          Your original spreadsheet columns will be preserved.
           Multiple Order IDs separated by - or -- are processed separately.
           Invalid or unreadable rows are skipped automatically.
           Each unique AliExpress Order ID is retrieved only once.
