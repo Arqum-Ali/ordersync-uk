@@ -2,28 +2,58 @@
 import { NextRequest, NextResponse } from "next/server";
 
 export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
-// GET: Retrieve all worksheet tabs from your configured spreadsheet
+// ============================================
+// GET: Google Spreadsheet tabs and worksheet data
+// ============================================
+
 export async function GET(req: NextRequest) {
   try {
     const url = process.env.GOOGLE_APPS_SCRIPT_URL;
     const key = process.env.SKU_INSPECTOR_KEY;
 
     if (!url || !key) {
-      throw new Error("Google Sheets environment variables are missing.");
+      throw new Error(
+        "Google Sheets environment variables are missing."
+      );
     }
 
-    const spreadsheetId = process.env.GOOGLE_SPREADSHEET_ID;
+    const action =
+      req.nextUrl.searchParams.get("action") || "listSheets";
 
-    if (!spreadsheetId) {
-      throw new Error("Google Spreadsheet ID is missing.");
+    const sheetName =
+      req.nextUrl.searchParams.get("sheetName");
+
+    const allowedActions = ["listSheets", "getData"];
+
+    if (!allowedActions.includes(action)) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Invalid API action.",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (action === "getData" && !sheetName) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Worksheet name is required.",
+        },
+        { status: 400 }
+      );
     }
 
     const appsScriptUrl = new URL(url);
 
-    appsScriptUrl.searchParams.set("action", "listSheets");
+    appsScriptUrl.searchParams.set("action", action);
     appsScriptUrl.searchParams.set("key", key);
+
+    if (sheetName) {
+      appsScriptUrl.searchParams.set("sheetName", sheetName);
+    }
 
     const response = await fetch(appsScriptUrl.toString(), {
       method: "GET",
@@ -34,7 +64,9 @@ export async function GET(req: NextRequest) {
     const data = await response.json();
 
     if (!response.ok || !data.success) {
-      throw new Error(data.message || "Unable to retrieve worksheet tabs.");
+      throw new Error(
+        data.message || "Google Sheets request failed."
+      );
     }
 
     return NextResponse.json(data);
@@ -55,14 +87,20 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// POST: Preserve your existing order automation functionality
+
+// ============================================
+// POST: Existing order automation functionality
+// ============================================
+
 export async function POST(req: NextRequest) {
   try {
     const url = process.env.ORDER_AUTOMATION_URL;
     const key = process.env.ORDER_AUTOMATION_KEY;
 
     if (!url || !key) {
-      throw new Error("Order automation environment variables are missing.");
+      throw new Error(
+        "Google Sheets environment variables missing"
+      );
     }
 
     const body = await req.json();
@@ -106,15 +144,18 @@ export async function POST(req: NextRequest) {
     try {
       data = JSON.parse(text);
     } catch {
-      throw new Error("Google Apps Script returned an invalid response.");
+      throw new Error(
+        "Google Apps Script returned an invalid response"
+      );
     }
 
     return NextResponse.json(data, {
-      status: response.ok && data.success ? 200 : 400,
+      status:
+        response.ok && data.success ? 200 : 400,
     });
 
   } catch (error) {
-    console.error("Order automation POST error:", error);
+    console.error("Google Sheets POST error:", error);
 
     return NextResponse.json(
       {
@@ -122,7 +163,7 @@ export async function POST(req: NextRequest) {
         message:
           error instanceof Error
             ? error.message
-            : "Google Sheets connection failed.",
+            : "Google Sheets connection failed",
       },
       { status: 500 }
     );
