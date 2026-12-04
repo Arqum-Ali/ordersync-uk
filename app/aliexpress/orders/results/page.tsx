@@ -12,6 +12,7 @@ interface ExtractedData {
   accountId: string;
   accountLabel?: string;
   fileName?: string;
+  sheetName?: string;
   orders: ExtractedOrder[];
 }
 
@@ -420,6 +421,8 @@ export default function OrderResultsPage() {
 
   const [results, setResults] = useState<OrderResult[]>([]);
   const [pageLoading, setPageLoading] = useState(true);
+  const [savingTracking, setSavingTracking] = useState(false);
+  const [trackingSaveMessage, setTrackingSaveMessage] = useState('');
 
   const [orderFilter, setOrderFilter] =
     useState<'all' | 'late' | 'over7'>('all');
@@ -658,6 +661,67 @@ export default function OrderResultsPage() {
         ? over7Rows
         : allSpreadsheetRows;
 
+  async function saveTrackingToGoogleSheets() {
+    if (!extracted?.sheetName) {
+      setTrackingSaveMessage(
+        'Selected worksheet name is missing. Go back to Order Management, select a worksheet, and extract the orders again.'
+      );
+      return;
+    }
+
+    const trackingMap = new Map<string, string>();
+
+    // Use all retrieved results, regardless of the active table filter.
+    for (const row of allSpreadsheetRows) {
+      const orderId = String(row.orderId || '').trim();
+      const tracking = String(row.tracking || '').trim();
+
+      if (/^\d+$/.test(orderId) && tracking && !trackingMap.has(orderId)) {
+        trackingMap.set(orderId, tracking);
+      }
+    }
+
+    const orders = Array.from(trackingMap.entries()).map(
+      ([orderId, tracking]) => ({ orderId, tracking })
+    );
+
+    if (orders.length === 0) {
+      setTrackingSaveMessage('No tracking numbers are available to save yet.');
+      return;
+    }
+
+    try {
+      setSavingTracking(true);
+      setTrackingSaveMessage('');
+
+      const response = await fetch('/api/google-sheets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'saveTracking',
+          sheetName: extracted.sheetName,
+          orders,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || data.success !== true) {
+        throw new Error(data.message || 'Could not save tracking numbers.');
+      }
+
+      setTrackingSaveMessage(
+        `Saved to ${data.sheetName || extracted.sheetName}: ${data.updated || 0} rows updated; ${data.alreadyFilled || 0} rows already had tracking numbers.`
+      );
+    } catch (error) {
+      setTrackingSaveMessage(
+        error instanceof Error ? error.message : 'Failed to save tracking numbers.'
+      );
+    } finally {
+      setSavingTracking(false);
+    }
+  }
+
   if (pageLoading) {
     return (
       <main style={styles.page}>
@@ -727,6 +791,45 @@ export default function OrderResultsPage() {
                 Primary account: {extracted.accountLabel || extracted.accountId}
               </p>
             </div>
+          </div>
+
+          <div style={{ marginBottom: '18px' }}>
+            <button
+              type="button"
+              onClick={saveTrackingToGoogleSheets}
+              disabled={savingTracking || results.some((item) => item.loading)}
+              style={{
+                background:
+                  savingTracking || results.some((item) => item.loading)
+                    ? '#94a3b8'
+                    : '#15803d',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '8px',
+                padding: '12px 20px',
+                fontSize: '14px',
+                fontWeight: 700,
+                cursor:
+                  savingTracking || results.some((item) => item.loading)
+                    ? 'not-allowed'
+                    : 'pointer',
+              }}
+            >
+              {savingTracking
+                ? 'Saving Tracking Numbers...'
+                : results.some((item) => item.loading)
+                  ? 'Waiting for order lookups to finish...'
+                  : 'Save Tracking Numbers to Google Sheets'}
+            </button>
+
+            {trackingSaveMessage && (
+              <p role="status" style={{ marginTop: '10px', fontSize: '13px' }}>
+                {trackingSaveMessage}
+              </p>
+            )}
+            <p style={{ color: '#64748b', fontSize: '12px', marginTop: '7px' }}>
+              Saves each retrieved tracking number against its matching AliExpress order ID. Existing Tracking cells are left unchanged.
+            </p>
           </div>
 
           <div style={styles.filters}>
